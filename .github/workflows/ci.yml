@@ -8,6 +8,8 @@ on:
 
 env:
   MAKEFLAGS: -j16
+  TLON_SHELL: /bin/bash
+  npm_config_script_shell: /bin/bash
 
 jobs:
   changes:
@@ -493,15 +495,17 @@ jobs:
       needs.changes.outputs.app == 'true' || needs.changes.outputs.backend ==
       'true'
     runs-on: graphide-linux-x64-32
-    name: E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/20)
+    name: E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/36)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { group: 1, start: 1, end: 5 }
-          - { group: 2, start: 6, end: 10 }
-          - { group: 3, start: 11, end: 15 }
-          - { group: 4, start: 16, end: 20 }
+          - { group: 1, start: 1, end: 6 }
+          - { group: 2, start: 7, end: 12 }
+          - { group: 3, start: 13, end: 18 }
+          - { group: 4, start: 19, end: 24 }
+          - { group: 5, start: 25, end: 30 }
+          - { group: 6, start: 31, end: 36 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -519,9 +523,9 @@ jobs:
           cache-from: type=gha,scope=e2e-rube
           cache-to: ${{ matrix.group == 1 && 'type=gha,mode=max,scope=e2e-rube' || '' }}
 
-      - name: Run E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/20)
+      - name: Run E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/36)
         env:
-          TOTAL_SHARDS: 20
+          TOTAL_SHARDS: 36
           SHARD_START: ${{ matrix.start }}
           SHARD_END: ${{ matrix.end }}
           SKIP_MERGE: "true"
