@@ -7,6 +7,9 @@ set -e
 
 # Configuration
 TOTAL_SHARDS=${TOTAL_SHARDS:-2}  # Reduced from 4 to 2 for better resource management
+SHARD_START=${SHARD_START:-1}
+SHARD_END=${SHARD_END:-$TOTAL_SHARDS}
+SKIP_MERGE=${SKIP_MERGE:-false}
 CONTAINER_NAME="tlon-e2e"
 IMAGE_NAME="tlon-e2e-runner"
 RESULTS_DIR="test-results"
@@ -50,7 +53,7 @@ BLUE='\033[0;34m'
 NC='\033[0m' # No Color
 
 echo -e "${BLUE}=== E2E Parallel Test Runner ===${NC}"
-echo "Total shards: $TOTAL_SHARDS"
+echo "Total shards: $TOTAL_SHARDS (running shards ${SHARD_START}..${SHARD_END})"
 
 # Check if Docker or Podman is available
 if command -v docker &> /dev/null; then
@@ -123,7 +126,7 @@ fi
 # Clean up any existing containers with retries
 echo -e "${YELLOW}Cleaning up any existing containers...${NC}"
 cleanup_containers() {
-    for shard in $(seq 1 $TOTAL_SHARDS); do
+    for shard in $(seq $SHARD_START $SHARD_END); do
         container_name="${CONTAINER_NAME}-shard-${shard}"
         # Force stop and remove to ensure cleanup
         if $CONTAINER_CMD ps -a --format "{{.Names}}" | grep -q "^${container_name}$"; then
@@ -136,20 +139,18 @@ cleanup_containers() {
     done
 }
 
-# Try cleanup twice to ensure everything is removed
-cleanup_containers
-sleep 1
-cleanup_containers
-
-# Force network cleanup for stuck endpoints
-echo -e "${YELLOW}Cleaning up network endpoints...${NC}"
-for shard in $(seq 1 $TOTAL_SHARDS); do
-    container_name="${CONTAINER_NAME}-shard-${shard}"
-    $CONTAINER_CMD network disconnect -f bridge $container_name 2>/dev/null || true
-done
-
-# Wait for Docker to fully release network endpoints
-sleep 3
+# Only run cleanup sleeps if pre-existing containers were found
+if [ "$existing_containers" -gt 0 ]; then
+    cleanup_containers
+    sleep 1
+    cleanup_containers
+    echo -e "${YELLOW}Cleaning up network endpoints...${NC}"
+    for shard in $(seq $SHARD_START $SHARD_END); do
+        container_name="${CONTAINER_NAME}-shard-${shard}"
+        $CONTAINER_CMD network disconnect -f bridge $container_name 2>/dev/null || true
+    done
+    sleep 3
+fi
 
 # Double-check that all containers are gone
 remaining=$($CONTAINER_CMD ps -a --filter "name=${CONTAINER_NAME}-shard" --format "{{.Names}}" 2>/dev/null | wc -l)
@@ -209,7 +210,7 @@ validate_shard_outputs() {
 stop_running_shards() {
     local skip_shard="${1:-}"
 
-    for shard in $(seq 1 $TOTAL_SHARDS); do
+    for shard in $(seq $SHARD_START $SHARD_END); do
         if [ -n "$skip_shard" ] && [ "$shard" = "$skip_shard" ]; then
             continue
         fi
@@ -225,8 +226,10 @@ stop_running_shards() {
 # Function to run a single shard
 run_shard() {
     local shard=$1
-    # Larger port offset for 2 shards to avoid any potential conflicts
-    local port_offset=$((($shard - 1) * 20))
+    local shard_count=$((SHARD_END - SHARD_START + 1))
+    local local_shard=$((shard - SHARD_START + 1))
+    # Port offset scoped to local runner's shard slice to avoid collisions
+    local port_offset=$((($local_shard - 1) * 20))
 
     echo -e "${BLUE}Starting shard $shard/$TOTAL_SHARDS (port offset: $port_offset)${NC}"
 
@@ -313,7 +316,7 @@ run_shard() {
     # and the VM's scheduler does better load balancing than manual affinity
     local cpu_affinity=""
     local num_cores=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
-    local cores_per_shard=$((num_cores / TOTAL_SHARDS))
+    local cores_per_shard=$((num_cores / shard_count))
     local is_macos=false
     if [[ "$OSTYPE" == "darwin"* ]]; then
         is_macos=true
@@ -323,7 +326,7 @@ run_shard() {
     # macOS: Docker runs in VM, affinity doesn't work reliably
     # Linux: Requires >= 4 cores per shard for heavy workload (ships + vite servers)
     if [ "$is_macos" = false ] && [ "$cores_per_shard" -ge 4 ]; then
-        local start_cpu=$(( (shard - 1) * cores_per_shard ))
+        local start_cpu=$(( (local_shard - 1) * cores_per_shard ))
         local end_cpu=$(( start_cpu + cores_per_shard - 1 ))
         cpu_affinity="--cpuset-cpus=${start_cpu}-${end_cpu}"
         echo -e "${GREEN}CPU affinity enabled: Shard $shard using ${cpu_affinity}${NC}"
@@ -331,7 +334,7 @@ run_shard() {
         if [ "$is_macos" = true ]; then
             echo -e "${YELLOW}CPU affinity disabled on macOS (Docker VM will handle scheduling)${NC}"
         else
-            echo -e "${YELLOW}Insufficient cores for CPU affinity (${num_cores} cores / ${TOTAL_SHARDS} shards, need >= 4 per shard)${NC}"
+            echo -e "${YELLOW}Insufficient cores for CPU affinity (${num_cores} cores / ${shard_count} local shards, need >= 4 per shard)${NC}"
         fi
     fi
 
@@ -435,13 +438,13 @@ if [ -n "$SPECIFIC_SHARD" ]; then
         wait
     fi
 else
-    # Run all shards in parallel
-    echo -e "${GREEN}Starting all $TOTAL_SHARDS shards in parallel...${NC}"
+    # Run selected shards in parallel
+    echo -e "${GREEN}Starting shards ${SHARD_START}..${SHARD_END} of $TOTAL_SHARDS in parallel...${NC}"
 
-    for shard in $(seq 1 $TOTAL_SHARDS); do
+    for shard in $(seq $SHARD_START $SHARD_END); do
         run_shard $shard
         # Small delay between container starts to avoid Docker network race conditions
-        sleep 0.5
+        sleep 0.2
     done
 
     # Wait for all containers to complete
@@ -451,13 +454,13 @@ else
     # Monitor container status
     all_done=false
     check_count=0
-    max_checks=360  # 30 minutes maximum (360 * 5 seconds)
+    max_checks=900  # 30 minutes maximum (900 * 2 seconds)
     failed_early=""
     failed_fast=false
 
     while [ "$all_done" = false ] && [ $check_count -lt $max_checks ]; do
         all_done=true
-        for shard in $(seq 1 $TOTAL_SHARDS); do
+        for shard in $(seq $SHARD_START $SHARD_END); do
             container_name="${CONTAINER_NAME}-shard-${shard}"
 
             # Check if container is still running
@@ -490,13 +493,13 @@ else
         fi
 
         if [ "$all_done" = false ]; then
-            sleep 5
+            sleep 2
             check_count=$((check_count + 1))
 
             # Show progress and container status every 30 seconds
-            if [ $((check_count % 6)) -eq 0 ]; then
+            if [ $((check_count % 15)) -eq 0 ]; then
                 echo ""
-                echo "Still running (${check_count} checks, $((check_count * 5)) seconds elapsed)..."
+                echo "Still running (${check_count} checks, $((check_count * 2)) seconds elapsed)..."
                 $CONTAINER_CMD ps | grep $CONTAINER_NAME || true
             else
                 echo -n "."
@@ -507,7 +510,7 @@ else
     if [ $check_count -ge $max_checks ]; then
         echo -e "${RED}Timeout: Tests took longer than 30 minutes${NC}"
         # Kill all containers
-        for shard in $(seq 1 $TOTAL_SHARDS); do
+        for shard in $(seq $SHARD_START $SHARD_END); do
             container_name="${CONTAINER_NAME}-shard-${shard}"
             $CONTAINER_CMD stop $container_name 2>/dev/null || true
         done
@@ -523,7 +526,7 @@ else
     # Capture container logs for all shards (for debugging)
     echo -e "${BLUE}Capturing container logs...${NC}"
     mkdir -p "$PROJECT_ROOT/apps/tlon-web/$RESULTS_DIR/logs"
-    for shard in $(seq 1 $TOTAL_SHARDS); do
+    for shard in $(seq $SHARD_START $SHARD_END); do
         container_name="${CONTAINER_NAME}-shard-${shard}"
         if $CONTAINER_CMD ps -a | grep -q $container_name; then
             echo "  Saving logs for shard $shard..."
@@ -535,7 +538,7 @@ else
         echo -e "${YELLOW}Skipping report merge because a shard failed early${NC}"
 
         echo -e "${YELLOW}Cleaning up containers...${NC}"
-        for shard in $(seq 1 $TOTAL_SHARDS); do
+        for shard in $(seq $SHARD_START $SHARD_END); do
             container_name="${CONTAINER_NAME}-shard-${shard}"
             $CONTAINER_CMD stop $container_name 2>/dev/null || true
             $CONTAINER_CMD rm -f $container_name 2>/dev/null || true
@@ -549,7 +552,7 @@ else
 
     # Check for failures
     failed_shards=""
-    for shard in $(seq 1 $TOTAL_SHARDS); do
+    for shard in $(seq $SHARD_START $SHARD_END); do
         container_name="${CONTAINER_NAME}-shard-${shard}"
 
         # Check if container exists before inspecting
@@ -578,19 +581,21 @@ else
         echo -e "${RED}Failed shards:$failed_shards${NC}"
     fi
 
-    # Merge test results
-    echo -e "${BLUE}Merging test results...${NC}"
-    cd "$PROJECT_ROOT/apps/tlon-web"
+    # Merge test results unless running as a matrix slice
     merge_failed=false
-    if ! TOTAL_SHARDS=$TOTAL_SHARDS node rube/merge-reports.js; then
-        merge_failed=true
+    if [ "$SKIP_MERGE" != "true" ]; then
+        echo -e "${BLUE}Merging test results...${NC}"
+        cd "$PROJECT_ROOT/apps/tlon-web"
+        if ! TOTAL_SHARDS=$TOTAL_SHARDS node rube/merge-reports.js; then
+            merge_failed=true
+        fi
     fi
 
     echo -e "${GREEN}Test execution complete!${NC}"
 
     # Clean up containers
     echo -e "${YELLOW}Cleaning up containers...${NC}"
-    for shard in $(seq 1 $TOTAL_SHARDS); do
+    for shard in $(seq $SHARD_START $SHARD_END); do
         container_name="${CONTAINER_NAME}-shard-${shard}"
         $CONTAINER_CMD stop $container_name 2>/dev/null || true
         $CONTAINER_CMD rm -f $container_name 2>/dev/null || true

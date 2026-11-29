@@ -28,8 +28,8 @@ RUN curl -fsSL "https://github.com/casey/just/releases/download/1.59.0/just-1.59
     -o /usr/local/bin/yq && \
     chmod +x /usr/local/bin/yq
 
-# Install pnpm
-RUN npm install -g pnpm@11.9.0
+# Install pnpm and TypeScript (kept in base layer for BuildKit cache reuse)
+RUN npm install -g pnpm@11.9.0 typescript
 
 # Set working directory
 WORKDIR /workspace
@@ -104,9 +104,6 @@ COPY ../../../scripts/ /workspace/scripts/
 # Build packages if needed
 WORKDIR /workspace
 RUN pnpm build:packages
-
-# Install TypeScript globally for rube compilation
-RUN npm install -g typescript
 
 # Pre-compile rube scripts
 WORKDIR /workspace/apps/tlon-web

@@ -2,32 +2,24 @@ name: CI (Test and Build)
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [develop, graphide-ci]
+  workflow_dispatch:
+
+env:
+  MAKEFLAGS: -j16
 
 jobs:
-  # Detect which parts of the monorepo changed so downstream jobs can skip
-  # work that the change set can't affect. `app` is an ignore-list: it's true
-  # for ANY change except ones confined to the isolated bot/plugin packages
-  # (openclaw/hermes/tlon-bot-e2e/tlon-skill — not consumed by the app, covered
-  # by their own workflows), Harness (tested by harness-ci) or docs. New
-  # packages therefore default to running the app suite, so we never silently
-  # skip needed tests. `bots` mirrors the bot package list positively; it gates
-  # the bot-checks job that keeps the checks only test-build used to provide
-  # (see below) running on bot-only PRs.
   changes:
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     outputs:
-      app: ${{ steps.filter-app.outputs.app }}
-      backend: ${{ steps.filter.outputs.backend }}
-      bots: ${{ steps.filter.outputs.bots }}
-      hermes: ${{ steps.filter.outputs.hermes }}
+      app: ${{ github.event_name == 'pull_request' && steps.filter-app.outputs.app || 'true' }}
+      backend: ${{ github.event_name == 'pull_request' && steps.filter.outputs.backend || 'false' }}
+      bots: ${{ github.event_name == 'pull_request' && steps.filter.outputs.bots || 'false' }}
+      hermes: ${{ github.event_name == 'pull_request' && steps.filter.outputs.hermes || 'false' }}
     steps:
-      # An ignore-list filter only works with predicate-quantifier `every`:
-      # a file counts only if it matches every pattern — `**` AND each `!`
-      # exclusion. Under the default `some`, `**` matches everything and the
-      # exclusions are dead letters (the pre-#6128 gating had this bug).
-      # The quantifier is step-wide and `every` would break the positive
-      # OR-lists below, so `app` gets its own step.
       - name: Filter changed paths (app ignore-list)
+        if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter-app
         with:
@@ -43,6 +35,7 @@ jobs:
               - '!docs/**'
               - '!**/*.md'
       - name: Filter changed paths
+        if: github.event_name == 'pull_request'
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3
         id: filter
         with:
@@ -61,14 +54,172 @@ jobs:
             hermes:
               - 'packages/hermes-tlon-adapter/**'
 
-  # The app-wide suite. Skipped only when the filter positively reported
-  # app == 'false' (bot-/docs-only PRs). Written `!= 'false'` rather than
-  # `== 'true'` to fail closed: if the changes job errors, its outputs are
-  # empty and a plain `== 'true'` gate would skip the suite entirely.
-  test-build:
+  lint-typecheck-build:
+    name: Lint, Typecheck, and Build
     needs: changes
     if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --recursive --frozen-lockfile --prefer-offline
+
+      - name: Lint, Format, Icons, Typecheck, and Build
+        env:
+          NODE_OPTIONS: --max-old-space-size=8192
+        run: |
+          set -euo pipefail
+
+          # Run static checks and package builds in parallel
+          (
+            pnpm check:native-navigation-icons
+            pnpm format:check
+            pnpm -r lint
+          ) &
+          pid_lint=$!
+
+          pnpm build:packages &
+          pid_pkgs=$!
+
+          wait "$pid_lint"
+          wait "$pid_pkgs"
+
+          # Run typecheck, mobile build, and web build in parallel
+          pnpm -r tsc &
+          pid_tsc=$!
+          pnpm build:mobile &
+          pid_mobile=$!
+          pnpm build:web &
+          pid_web=$!
+
+          wait "$pid_tsc"
+          wait "$pid_mobile"
+          wait "$pid_web"
+
+  test-unit:
+    name: Unit Tests (Workspace)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
+    runs-on: graphide-linux-x64-32
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+
+      - name: Cache better-sqlite3 native build
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: node_modules/better-sqlite3/build/Release
+          key: better-sqlite3-${{ runner.os }}-${{ hashFiles('.nvmrc', 'pnpm-lock.yaml') }}
+
+      - name: Install dependencies
+        run: pnpm install --recursive --frozen-lockfile --prefer-offline
+
+      - name: Ensure better-sqlite3 native module
+        run: node -e "require('better-sqlite3')" || npm rebuild better-sqlite3
+
+      - name: Build api package
+        run: pnpm build:api
+
+      - name: Run workspace unit tests
+        run: pnpm run -r --workspace-concurrency=8 --filter '!@tloncorp/tlon-skill' --filter '!@tloncorp/openclaw' test run
+
+  test-openclaw:
+    name: Unit Tests (OpenClaw)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
+    runs-on: graphide-linux-x64-32
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Setup Node.js environment
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Setup PNPM
+        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --recursive --frozen-lockfile --prefer-offline
+
+      - name: Build api package
+        run: pnpm build:api
+
+      - name: Run OpenClaw tests (4 parallel shards)
+        run: |
+          set -euo pipefail
+          pids=()
+          for s in 1 2 3 4; do
+            pnpm --filter '@tloncorp/openclaw' exec vitest run src/ scripts/upstream-watch/ --shard="$s/4" &
+            pids+=($!)
+          done
+          for pid in "${pids[@]}"; do
+            wait "$pid"
+          done
+
+  test-tlon-skill:
+    name: Tests and Build Smoke (tlon-skill)
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.app != 'false' }}
+    runs-on: graphide-linux-x64-32
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -85,54 +236,45 @@ jobs:
 
       - name: Setup PNPM
         uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
+
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
-          run_install: |
-            - recursive: true
-              args: [--frozen-lockfile]
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
 
-      - name: Check native navigation icons
-        run: pnpm check:native-navigation-icons
+      - name: Install dependencies
+        run: pnpm install --recursive --frozen-lockfile --prefer-offline
 
-      - name: Check formatting
-        run: pnpm format:check
+      - name: Build api package
+        run: pnpm build:api
 
-      - name: Run Lint
-        run: pnpm -r lint
+      - name: Run tlon-skill unit, hermetic integration, and build smoke in parallel
+        run: |
+          set -euo pipefail
+          pnpm --filter '@tloncorp/tlon-skill' test:unit &
+          pid_unit=$!
+          pnpm --filter '@tloncorp/tlon-skill' test:integration &
+          pid_int=$!
+          pnpm --filter '@tloncorp/tlon-skill' build:smoke &
+          pid_smoke=$!
+          wait "$pid_unit"
+          wait "$pid_int"
+          wait "$pid_smoke"
 
-      - name: Build editor package (allows us to run type checks)
-        run: pnpm build:editor
-
-      - name: Check Types
-        run: pnpm -r tsc
-
-      - name: Run Tests
-        run: pnpm test:ci
-
-      - name: tlon-skill build smoke
-        run: pnpm --filter '@tloncorp/tlon-skill' build:smoke
-
-      - name: Build packages
-        run: pnpm build:all
-        env:
-          NODE_OPTIONS: --max-old-space-size=6144
-
-  # Unit-level checks for the bot/plugin packages, mirroring what test-build's
-  # repo-wide format/lint/tsc/test:ci ran for them before gating. Only
-  # needed when test-build is skipped (bot-only PRs); on mixed PRs test-build
-  # covers all of this. The openclaw and tlon-bot-e2e unit steps duplicate
-  # jobs in the path-triggered openclaw-ci workflow, on purpose: that
-  # workflow can't be a required status check (a paths-filtered workflow
-  # never reports on unrelated PRs, wedging a required context), so this job
-  # is what puts that coverage behind the CI OK merge gate. Their heavyweight
-  # bot E2E suites stay in openclaw-ci only, non-blocking. The Hermes
-  # adapter's Python tests are not here: test-build doesn't run them, so they
-  # live in hermes-checks below.
   bot-checks:
     needs: changes
     if:
       needs.changes.outputs.app == 'false' && needs.changes.outputs.bots ==
       'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     name: Bot Package Checks
     steps:
       - name: Checkout
@@ -174,33 +316,20 @@ jobs:
       - name: tlon-skill typecheck, tests, and build smoke
         run: pnpm --filter '@tloncorp/tlon-skill' check
 
-      # The drift contract lives in @tloncorp/shared (it owns the static
-      # command lists) but its whole purpose is catching runtime changes — and
-      # a bot-only PR skips test-build, where the shared suite runs. Without
-      # this step, editing a runtime's command registry could never turn it red.
       - name: Bot command drift contract
         run:
           pnpm --filter '@tloncorp/shared' test run
           src/domain/runtimeCommandContract.test.ts
 
-  # Hermes adapter Python tests, behind the CI OK gate. Its own job rather
-  # than a bot-checks step because bot-checks is skipped on mixed PRs (where
-  # test-build runs instead, and test-build doesn't run Python): gating only on
-  # `hermes` means the adapter's owner-only permission guard is tested on every
-  # PR that touches it. The same suite also runs in hermes-ci, which can't be
-  # a required check (it's paths-filtered).
   hermes-checks:
     needs: changes
     if: needs.changes.outputs.hermes == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-16
     name: Hermes Adapter Checks
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      # dev/test.sh runs under `uv run --python 3.14`, the only Python
-      # hermes-agent v0.22.6 supports; uv fetches the interpreter. The uv
-      # version matches dev/Dockerfile.e2e's.
       - name: Setup uv
         uses: astral-sh/setup-uv@d0cc045d04ccac9d8b7881df0226f9e82c39688e # v6
         with:
@@ -209,19 +338,20 @@ jobs:
       - name: Run Hermes adapter unit tests
         run: ./packages/hermes-tlon-adapter/dev/test.sh
 
-  # Merge gate: the single required status check for this repo ("CI OK" in
-  # branch protection). It aggregates the conditionally-skipped jobs above
-  # into one context that always reports: a skipped need is fine (the filter
-  # said that suite wasn't relevant to the diff), but any failure or
-  # cancellation — including the changes job itself erroring — fails the
-  # gate. `always()` (not `!cancelled()`) so a cancelled run reports a
-  # failure instead of a skip, which would satisfy the required check.
-  # When adding a new filter-gated job, append it to `needs` here.
   ci-ok:
     name: CI OK
-    needs: [changes, test-build, bot-checks, hermes-checks]
+    needs:
+      [
+        changes,
+        lint-typecheck-build,
+        test-unit,
+        test-openclaw,
+        test-tlon-skill,
+        bot-checks,
+        hermes-checks,
+      ]
     if: ${{ always() }}
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     steps:
       - name: Verify gated jobs succeeded or were skipped
         run: |
@@ -233,14 +363,10 @@ jobs:
           done
           echo "All gated jobs succeeded or were skipped."
 
-  # Production-build smoke test. The parallel e2e suite runs against the Vite
-  # *dev* server; this boots the minified `vite build` output to catch
-  # prod-only runtime errors (transpilation/minification breakage) that the dev
-  # build can't surface. Front-end concern → gated on `app`.
   smoke-test:
     needs: changes
     if: needs.changes.outputs.app == 'true'
-    runs-on: blacksmith-4vcpu-ubuntu-2204
+    runs-on: graphide-linux-x64-32
     name: Production Build Smoke Test
     steps:
       - name: Checkout
@@ -253,15 +379,27 @@ jobs:
 
       - name: Setup PNPM
         uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
-        with:
-          run_install: |
-            - recursive: true
-              args: [--frozen-lockfile]
 
-      - name: Build packages
-        run: pnpm build:all
+      - name: Get pnpm store directory
+        id: pnpm-cache
+        shell: bash
+        run: echo "STORE_PATH=$(pnpm store path --silent)" >> $GITHUB_OUTPUT
+
+      - name: Cache pnpm store
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ steps.pnpm-cache.outputs.STORE_PATH }}
+          key: pnpm-store-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}
+          restore-keys: |
+            pnpm-store-${{ runner.os }}-
+
+      - name: Install dependencies
+        run: pnpm install --recursive --frozen-lockfile --prefer-offline
+
+      - name: Build workspace packages
+        run: pnpm build:packages
         env:
-          NODE_OPTIONS: --max-old-space-size=6144
+          NODE_OPTIONS: --max-old-space-size=8192
 
       - name: Get Playwright version
         id: playwright-version
@@ -285,19 +423,16 @@ jobs:
         working-directory: ./apps/tlon-web
 
       - name: Setup just
-        # rube assembles ship desks with the repository justfile. (The parallel
-        # e2e job gets just and yq from the rube Docker image; this smoke test
-        # runs on the bare runner.)
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           just-version: 1.59.0
 
       - name: Install rsync and yq
-        # The desk build copies with rsync, and fetch-deps.sh reads
-        # desk-deps.yaml with yq v4, which apt doesn't ship.
         run: |
-          sudo apt-get update
-          sudo apt-get install -y rsync
+          if ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rsync
+          fi
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.54.1/yq_linux_amd64 -o "$RUNNER_TEMP/bin/yq"
           chmod +x "$RUNNER_TEMP/bin/yq"
@@ -321,25 +456,21 @@ jobs:
             ./apps/tlon-web/playwright-report/
           retention-days: 7
 
-  # Backend tests
   backend-test:
     needs: changes
     if: needs.changes.outputs.backend == 'true'
-    runs-on: blacksmith-2vcpu-ubuntu-2404
+    runs-on: graphide-linux-x64-16
     name: Backend Tests
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup just
-        # run-tests.sh assembles the groups desk with `just build`.
         uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3 # v4
         with:
           just-version: 1.59.0
 
       - name: Install yq
-        # fetch-deps.sh reads desk-deps.yaml with yq v4, which apt
-        # doesn't ship.
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
           curl -fsSL https://github.com/mikefarah/yq/releases/download/v4.54.1/yq_linux_amd64 -o "$RUNNER_TEMP/bin/yq"
@@ -347,47 +478,53 @@ jobs:
           echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
 
       - name: Run Backend Tests for Groups
-        # The ship runs in a container, which has the tools click needs; the
-        # desk is assembled on the runner, which needs rsync. docker is the
-        # runtime the other jobs use on these runners.
         env:
           CONTAINER_RUNTIME: docker
         run: |
-          sudo apt-get update
-          sudo apt-get install -y rsync
+          if ! command -v rsync >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y rsync
+          fi
           ./scripts/backend/run-tests.sh
-  # Parallel E2E Tests using Docker containers
+
   e2e-parallel:
     needs: changes
     if:
       needs.changes.outputs.app == 'true' || needs.changes.outputs.backend ==
       'true'
-    runs-on: blacksmith-16vcpu-ubuntu-2204
-    name: E2E Tests (Parallel - 4 shards)
+    runs-on: graphide-linux-x64-32
+    name: E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/20)
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { group: 1, start: 1, end: 5 }
+          - { group: 2, start: 6, end: 10 }
+          - { group: 3, start: 11, end: 15 }
+          - { group: 4, start: 16, end: 20 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - name: Setup Node.js environment
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
-        with:
-          node-version-file: .nvmrc
-
-      - name: Setup PNPM
-        uses: pnpm/action-setup@a3252b78c470c02df07e9d59298aecedc3ccdd6d # v3
-        with:
-          run_install: |
-            - recursive: true
-              args: [--frozen-lockfile]
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
 
       - name: Build E2E Docker Image
-        run: |
-          cd apps/tlon-web
-          pnpm e2e:parallel:build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: apps/tlon-web/rube/Dockerfile
+          load: true
+          tags: tlon-e2e-runner
+          cache-from: type=gha,scope=e2e-rube
+          cache-to: ${{ matrix.group == 1 && 'type=gha,mode=max,scope=e2e-rube' || '' }}
 
-      - name: Run E2E Tests (Parallel)
+      - name: Run E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/20)
         env:
-          TOTAL_SHARDS: 4
+          TOTAL_SHARDS: 20
+          SHARD_START: ${{ matrix.start }}
+          SHARD_END: ${{ matrix.end }}
+          SKIP_MERGE: "true"
           INCLUDE_OPTIONAL_SHIPS: false
           E2E_S3_ENDPOINT: ${{ secrets.E2E_S3_ENDPOINT }}
           E2E_S3_ACCESS_KEY_ID: ${{ secrets.E2E_S3_ACCESS_KEY_ID }}
@@ -396,16 +533,27 @@ jobs:
           E2E_S3_REGION: ${{ secrets.E2E_S3_REGION }}
         run: |
           cd apps/tlon-web
-          pnpm e2e:parallel
+          bash ./rube/parallel-runner.sh
+          python3 -c '
+          import glob, xml.etree.ElementTree as ET
+          total = fail = skip = err = 0
+          for p in sorted(glob.glob("test-results/shard-*/junit.xml")):
+              root = ET.parse(p).getroot()
+              t = int(root.attrib.get("tests", 0))
+              f = int(root.attrib.get("failures", 0))
+              s = int(root.attrib.get("skipped", 0))
+              e = int(root.attrib.get("errors", 0))
+              print(f"  {p}: tests={t} failures={f} errors={e} skipped={s}")
+              total += t; fail += f; skip += s; err += e
+          print(f"GROUP TOTAL: tests={total} failures={fail} errors={err} skipped={skip}")
+          '
 
       - name: Upload Test Results
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: always()
         with:
-          name: e2e-test-results
+          name: e2e-test-results-group-${{ matrix.group }}
           path: |
-            apps/tlon-web/test-results/merged-report/
-            apps/tlon-web/test-results/junit-merged.xml
             apps/tlon-web/test-results/logs/
             apps/tlon-web/test-results/shard-*/
-          retention-days: 30
+          retention-days: 7
