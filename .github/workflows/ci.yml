@@ -520,11 +520,13 @@ jobs:
         with:
           context: .
           file: apps/tlon-web/rube/Dockerfile
-          outputs: type=registry,oci-mediatypes=true,compression=zstd,compression-level=3,force-compression=true
+          outputs: type=registry,oci-mediatypes=true,compression=zstd,compression-level=3
           tags: |
             ghcr.io/graphide-oss/tlon-apps/e2e-runner:${{ github.sha }}
             ghcr.io/graphide-oss/tlon-apps/e2e-runner:latest
-          cache-from: type=gha,scope=e2e-rube
+          cache-from: |
+            type=registry,ref=ghcr.io/graphide-oss/tlon-apps/e2e-runner:latest
+            type=gha,scope=e2e-rube
           cache-to: type=gha,mode=max,scope=e2e-rube
 
   e2e-parallel:
@@ -533,19 +535,27 @@ jobs:
       needs.changes.outputs.app == 'true' || needs.changes.outputs.backend ==
       'true'
     runs-on: graphide-linux-x64-32
-    name: E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/48)
+    name: E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/64)
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { group: 1, start: 1, end: 6 }
-          - { group: 2, start: 7, end: 12 }
-          - { group: 3, start: 13, end: 18 }
-          - { group: 4, start: 19, end: 24 }
-          - { group: 5, start: 25, end: 30 }
-          - { group: 6, start: 31, end: 36 }
-          - { group: 7, start: 37, end: 42 }
-          - { group: 8, start: 43, end: 48 }
+          - { group: 1, start: 1, end: 4 }
+          - { group: 2, start: 5, end: 8 }
+          - { group: 3, start: 9, end: 12 }
+          - { group: 4, start: 13, end: 16 }
+          - { group: 5, start: 17, end: 20 }
+          - { group: 6, start: 21, end: 24 }
+          - { group: 7, start: 25, end: 28 }
+          - { group: 8, start: 29, end: 32 }
+          - { group: 9, start: 33, end: 36 }
+          - { group: 10, start: 37, end: 40 }
+          - { group: 11, start: 41, end: 44 }
+          - { group: 12, start: 45, end: 48 }
+          - { group: 13, start: 49, end: 52 }
+          - { group: 14, start: 53, end: 56 }
+          - { group: 15, start: 57, end: 60 }
+          - { group: 16, start: 61, end: 64 }
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -562,9 +572,9 @@ jobs:
           docker pull ghcr.io/graphide-oss/tlon-apps/e2e-runner:${{ github.sha }}
           docker tag ghcr.io/graphide-oss/tlon-apps/e2e-runner:${{ github.sha }} tlon-e2e-runner
 
-      - name: Run E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/48)
+      - name: Run E2E Tests (Shards ${{ matrix.start }}-${{ matrix.end }}/64)
         env:
-          TOTAL_SHARDS: 48
+          TOTAL_SHARDS: 64
           SHARD_START: ${{ matrix.start }}
           SHARD_END: ${{ matrix.end }}
           SKIP_MERGE: "true"
