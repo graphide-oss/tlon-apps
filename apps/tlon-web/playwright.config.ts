@@ -30,8 +30,8 @@ export default defineConfig({
 
   timeout: process.env.CI ? 120 * 1000 : 60 * 1000,
 
-  /* Run tests in files in parallel */
-  fullyParallel: false,
+  /* Distribute tests in large files across isolated shard containers */
+  fullyParallel: !!shard,
 
   /* Fail the build on CI if you accidentally left test.only in the source code. */
   forbidOnly: !!process.env.CI,
