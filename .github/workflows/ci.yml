@@ -10,7 +10,6 @@ env:
   MAKEFLAGS: -j16
   TLON_SHELL: /bin/bash
   PNPM_CONFIG_SCRIPT_SHELL: /bin/bash
-  pnpm_config_script_shell: /bin/bash
   npm_config_script_shell: /bin/bash
 
 permissions:
